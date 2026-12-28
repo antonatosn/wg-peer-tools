@@ -2,6 +2,10 @@
 
 [![CI](https://github.com/antonatosn/wg-peer-tools/actions/workflows/ci.yml/badge.svg)](https://github.com/antonatosn/wg-peer-tools/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/antonatosn/wg-peer-tools/actions/workflows/codeql.yml/badge.svg)](https://github.com/antonatosn/wg-peer-tools/actions/workflows/codeql.yml)
+[![Coverage](https://img.shields.io/badge/coverage-97%25-brightgreen)](https://github.com/antonatosn/wg-peer-tools/actions/workflows/ci.yml)
+[![Python](https://img.shields.io/badge/python-3.10%2B-blue)](https://www.python.org/)
+[![Dependencies](https://img.shields.io/badge/dependencies-stdlib%20only-brightgreen)](#requirements)
+[![License: MIT](https://img.shields.io/github/license/antonatosn/wg-peer-tools)](LICENSE)
 
 Lightweight, zero-dependency Linux CLI and systemd audit logger for managing WireGuard server peers without manually editing `wg0.conf`.
 
