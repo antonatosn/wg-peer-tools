@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""WireGuard peer manager: add, disconnect, enable, revoke, delete, list, qr.
+
+Automatically derives the VPN subnet, server IP, and listen port from the
+[Interface] section of /etc/wireguard/<iface>.conf and reads optional defaults
+(such as ENDPOINT) from /etc/wireguard/wg-peer.conf or environment variables.
+"""
+
+import argparse
+import ipaddress
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+WG_DIR = Path(os.environ.get("WG_DIR", "/etc/wireguard"))
+CONFIG_FILE = Path(os.environ.get("WG_PEER_CONFIG", str(WG_DIR / "wg-peer.conf")))
+
+
+def load_settings():
+    cfg = {
+        "IFACE": "wg0",
+        "ENDPOINT": "",
+        "CLIENT_ALLOWED_IPS": "0.0.0.0/0",
+        "CLIENT_DNS": "",
+        "PERSISTENT_KEEPALIVE": "25",
+    }
+    if CONFIG_FILE.exists():
+        for raw in CONFIG_FILE.read_text().splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = [p.strip() for p in s.split("=", 1)]
+            v = v.strip('"').strip("'")
+            if k in cfg:
+                cfg[k] = v
+
+    for env_key, cfg_key in [
+        ("WG_IFACE", "IFACE"),
+        ("WG_ENDPOINT", "ENDPOINT"),
+        ("WG_CLIENT_ALLOWED_IPS", "CLIENT_ALLOWED_IPS"),
+        ("WG_CLIENT_DNS", "CLIENT_DNS"),
+        ("WG_PERSISTENT_KEEPALIVE", "PERSISTENT_KEEPALIVE"),
+    ]:
+        if env_key in os.environ and os.environ[env_key] != "":
+            cfg[cfg_key] = os.environ[env_key]
+    return cfg
+
+
+def run(cmd, input_text=None, check=True):
+    return subprocess.run(
+        cmd,
+        input=input_text,
+        text=True,
+        capture_output=True,
+        check=check,
+    )
+
+
+def gen_keypair():
+    priv = run(["wg", "genkey"]).stdout.strip()
+    pub = run(["wg", "pubkey"], input_text=priv + "\n").stdout.strip()
+    return priv, pub
+
+
+def gen_psk():
+    return run(["wg", "genpsk"]).stdout.strip()
+
+
+def parse_wg_conf(wg_conf: Path):
+    """Return (interface_lines, peers) supporting both active and [DISABLED] peers."""
+    if not wg_conf.exists():
+        sys.exit(f"Error: {wg_conf} not found")
+
+    text = wg_conf.read_text()
+    iface_lines = []
+    peers = []
+    current = None
+    pending_name = None
+    pending_disabled = False
+    in_iface = False
+
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s == "[Interface]":
+            in_iface = True
+            current = None
+            iface_lines.append(raw)
+            continue
+
+        m_dis = re.match(r"^#\s*\[DISABLED\]\s*(.+)$", s)
+        if m_dis:
+            in_iface = False
+            pending_name = m_dis.group(1).strip()
+            pending_disabled = True
+            current = None
+            continue
+
+        if s == "[Peer]" or (pending_disabled and re.match(r"^#\s*\[Peer\]$", s)):
+            in_iface = False
+            current = {
+                "name": pending_name or "",
+                "disabled": pending_disabled,
+                "pubkey": "",
+                "psk": "",
+                "allowed_ips": "",
+                "extra": [],
+            }
+            pending_name = None
+            pending_disabled = False
+            peers.append(current)
+            continue
+
+        if in_iface:
+            if s.startswith("#") and not any(
+                k in s for k in ("Interface", "Address", "ListenPort", "PostUp", "PostDown")
+            ):
+                pending_name = s.lstrip("#").strip()
+                pending_disabled = False
+            else:
+                if pending_name is not None:
+                    iface_lines.append(f"# {pending_name}")
+                    pending_name = None
+                iface_lines.append(raw)
+        elif current is not None:
+            if not s:
+                current = None
+                continue
+            if current["disabled"] and s.startswith("#"):
+                inner = s.lstrip("#").strip()
+                if "=" in inner:
+                    k, v = [p.strip() for p in inner.split("=", 1)]
+                    if k == "PublicKey":
+                        current["pubkey"] = v
+                    elif k == "PresharedKey":
+                        current["psk"] = v
+                    elif k == "AllowedIPs":
+                        current["allowed_ips"] = v
+                    else:
+                        current["extra"].append(f"{k} = {v}")
+                continue
+            if s.startswith("#"):
+                pending_name = s.lstrip("#").strip()
+                pending_disabled = False
+                current = None
+            elif "=" in s:
+                k, v = [p.strip() for p in s.split("=", 1)]
+                if k == "PublicKey":
+                    current["pubkey"] = v
+                elif k == "PresharedKey":
+                    current["psk"] = v
+                elif k == "AllowedIPs":
+                    current["allowed_ips"] = v
+                else:
+                    current["extra"].append(f"{k} = {v}")
+        elif s.startswith("#"):
+            pending_name = s.lstrip("#").strip()
+            pending_disabled = False
+
+    while iface_lines and not iface_lines[-1].strip():
+        iface_lines.pop()
+
+    for p in peers:
+        if not p["name"]:
+            p["name"] = p["pubkey"][:8] or "unnamed"
+
+    return iface_lines, peers
+
+
+def parse_interface_meta(iface_lines):
+    """Extract server IPv4, subnet, listen port, and public key from [Interface]."""
+    server_ip = None
+    subnet = None
+    listen_port = "51820"
+    priv_key = None
+
+    for line in iface_lines:
+        s = line.strip()
+        if s.startswith("#") or "=" not in s:
+            continue
+        k, v = [p.strip() for p in s.split("=", 1)]
+        if k == "Address":
+            for addr in v.split(","):
+                addr = addr.strip()
+                try:
+                    iface = ipaddress.IPv4Interface(addr)
+                    server_ip = iface.ip
+                    subnet = iface.network
+                    break
+                except ValueError:
+                    continue
+        elif k == "ListenPort":
+            listen_port = v
+        elif k == "PrivateKey":
+            priv_key = v
+
+    if server_ip is None or subnet is None:
+        sys.exit("Error: IPv4 Address (e.g. 10.200.0.1/24) not found in [Interface]")
+    if not priv_key:
+        sys.exit("Error: PrivateKey not found in [Interface]")
+
+    server_pub = run(["wg", "pubkey"], input_text=priv_key + "\n").stdout.strip()
+    return server_ip, subnet, listen_port, server_pub
+
+
+def render_wg_conf(iface_lines, peers):
+    out = list(iface_lines)
+    for p in peers:
+        out.append("")
+        if p["disabled"]:
+            out.append(f"# [DISABLED] {p['name']}")
+            out.append("# [Peer]")
+            out.append(f"# PublicKey = {p['pubkey']}")
+            if p["psk"]:
+                out.append(f"# PresharedKey = {p['psk']}")
+            out.append(f"# AllowedIPs = {p['allowed_ips']}")
+            for ex in p["extra"]:
+                out.append(f"# {ex}")
+        else:
+            out.append(f"# {p['name']}")
+            out.append("[Peer]")
+            out.append(f"PublicKey = {p['pubkey']}")
+            if p["psk"]:
+                out.append(f"PresharedKey = {p['psk']}")
+            out.append(f"AllowedIPs = {p['allowed_ips']}")
+            out.extend(p["extra"])
+    return "\n".join(out) + "\n"
+
+
+def write_secure(path: Path, content: str):
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp.")
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(content)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def sync_interface(iface: str, wg_conf: Path, new_conf_text: str):
+    write_secure(wg_conf, new_conf_text)
+    stripped = run(["wg-quick", "strip", iface]).stdout
+    run(["wg", "syncconf", iface, "/dev/stdin"], input_text=stripped)
+
+
+def used_ips(server_ip, peers):
+    used = {server_ip}
+    for p in peers:
+        for item in p["allowed_ips"].split(","):
+            item = item.strip()
+            if not item:
+                continue
+            try:
+                net = ipaddress.IPv4Network(item, strict=False)
+                for h in net:
+                    used.add(h)
+            except ValueError:
+                pass
+    return used
+
+
+def allocate_ip(server_ip, subnet, peers, requested=None):
+    used = used_ips(server_ip, peers)
+    if requested:
+        ip = ipaddress.IPv4Address(requested)
+        if ip not in subnet or ip in (subnet.network_address, subnet.broadcast_address):
+            sys.exit(f"Error: {ip} is outside usable subnet {subnet}")
+        if ip in used:
+            sys.exit(f"Error: {ip} is already assigned")
+        return ip
+    for host in subnet.hosts():
+        if host not in used:
+            return host
+    sys.exit(f"Error: no free IPs left in {subnet}")
+
+
+def resolve_endpoint(cli_endpoint, cfg, listen_port):
+    ep = cli_endpoint or cfg.get("ENDPOINT", "")
+    if not ep:
+        sys.exit(
+            f"Error: endpoint not configured. Set ENDPOINT in {CONFIG_FILE}, "
+            f"WG_ENDPOINT env var, or pass --endpoint host:{listen_port}"
+        )
+    if ":" not in ep:
+        ep = f"{ep}:{listen_port}"
+    return ep
+
+
+def write_client_conf(name, client_priv, client_ip, subnet, server_pub, psk, endpoint, cfg):
+    conf_path = WG_DIR / f"{name}.conf"
+    lines = [
+        "[Interface]",
+        f"PrivateKey = {client_priv}",
+        f"Address = {client_ip}/{subnet.prefixlen}",
+    ]
+    if cfg.get("CLIENT_DNS"):
+        lines.append(f"DNS = {cfg['CLIENT_DNS']}")
+    lines.extend(
+        [
+            "",
+            "[Peer]",
+            f"Endpoint = {endpoint}",
+            f"PublicKey = {server_pub}",
+            f"PresharedKey = {psk}",
+            f"AllowedIPs = {cfg['CLIENT_ALLOWED_IPS']}",
+        ]
+    )
+    if cfg.get("PERSISTENT_KEEPALIVE"):
+        lines.append(f"PersistentKeepalive = {cfg['PERSISTENT_KEEPALIVE']}")
+    write_secure(conf_path, "\n".join(lines) + "\n")
+    return conf_path
+
+
+def show_qr(conf_path: Path):
+    if not conf_path.exists():
+        sys.exit(f"Error: {conf_path} not found")
+    subprocess.run(["qrencode", "-t", "ansiutf8", "-r", str(conf_path)], check=True)
+
+
+def validate_name(name, iface):
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name in (iface, "wg-peer"):
+        sys.exit(f"Error: invalid peer name '{name}'")
+
+
+def find_peer(peers, name):
+    target = next((p for p in peers if p["name"] == name), None)
+    if not target:
+        sys.exit(f"Error: peer '{name}' not found")
+    return target
+
+
+def cmd_list(args, cfg):
+    iface = args.iface or cfg["IFACE"]
+    wg_conf = WG_DIR / f"{iface}.conf"
+    _, peers = parse_wg_conf(wg_conf)
+    live = {}
+    res = run(["wg", "show", iface, "dump"], check=False)
+    now = int(time.time())
+    if res.returncode == 0:
+        for line in res.stdout.splitlines()[1:]:
+            cols = line.split("\t")
+            if len(cols) >= 7:
+                live[cols[0]] = {
+                    "endpoint": cols[2],
+                    "handshake": int(cols[4]),
+                }
+    print(f"{'NAME':<18} {'STATUS':<10} {'VPN IP':<17} {'CONF':<5} {'PSK':<4} {'ENDPOINT'}")
+    print("-" * 78)
+    for p in peers:
+        conf_ok = "yes" if (WG_DIR / f"{p['name']}.conf").exists() else "no"
+        psk_ok = "yes" if p["psk"] else "no"
+        info = live.get(p["pubkey"])
+        if p["disabled"]:
+            status = "disabled"
+            ep = "(disabled)"
+        elif info and info["handshake"] > 0 and (now - info["handshake"]) <= 180:
+            status = "online"
+            ep = info["endpoint"]
+        else:
+            status = "offline"
+            ep = info["endpoint"] if info else "(none)"
+        print(f"{p['name']:<18} {status:<10} {p['allowed_ips']:<17} {conf_ok:<5} {psk_ok:<4} {ep}")
+
+
+def cmd_add(args, cfg):
+    iface = args.iface or cfg["IFACE"]
+    wg_conf = WG_DIR / f"{iface}.conf"
+    validate_name(args.name, iface)
+    iface_lines, peers = parse_wg_conf(wg_conf)
+    if any(p["name"] == args.name for p in peers):
+        sys.exit(
+            f"Error: peer '{args.name}' already exists (use 'revoke' to rekey or 'enable' to re-enable)"
+        )
+
+    server_ip, subnet, listen_port, server_pub = parse_interface_meta(iface_lines)
+    endpoint = resolve_endpoint(args.endpoint, cfg, listen_port)
+    ip = allocate_ip(server_ip, subnet, peers, args.ip)
+    client_priv, client_pub = gen_keypair()
+    psk = gen_psk()
+
+    peers.append(
+        {
+            "name": args.name,
+            "disabled": False,
+            "pubkey": client_pub,
+            "psk": psk,
+            "allowed_ips": f"{ip}/32",
+            "extra": [],
+        }
+    )
+
+    sync_interface(iface, wg_conf, render_wg_conf(iface_lines, peers))
+    conf_path = write_client_conf(
+        args.name, client_priv, ip, subnet, server_pub, psk, endpoint, cfg
+    )
+    print(f"Added peer '{args.name}' ({ip}/32) -> {conf_path}")
+    if not args.no_qr:
+        show_qr(conf_path)
+
+
+def cmd_disconnect(args, cfg):
+    iface = args.iface or cfg["IFACE"]
+    wg_conf = WG_DIR / f"{iface}.conf"
+    validate_name(args.name, iface)
+    iface_lines, peers = parse_wg_conf(wg_conf)
+    target = find_peer(peers, args.name)
+    if target["disabled"]:
+        print(f"Peer '{args.name}' is already disconnected/disabled.")
+        return
+    target["disabled"] = True
+    sync_interface(iface, wg_conf, render_wg_conf(iface_lines, peers))
+    print(
+        f"Disconnected & disabled peer '{args.name}' ({target['allowed_ips']}). "
+        f"Re-enable with: wg-peer enable {args.name}"
+    )
+
+
+def cmd_enable(args, cfg):
+    iface = args.iface or cfg["IFACE"]
+    wg_conf = WG_DIR / f"{iface}.conf"
+    validate_name(args.name, iface)
+    iface_lines, peers = parse_wg_conf(wg_conf)
+    target = find_peer(peers, args.name)
+    if not target["disabled"]:
+        print(f"Peer '{args.name}' is already enabled.")
+        return
+    target["disabled"] = False
+    sync_interface(iface, wg_conf, render_wg_conf(iface_lines, peers))
+    print(f"Re-enabled peer '{args.name}' ({target['allowed_ips']}).")
+
+
+def cmd_revoke(args, cfg):
+    iface = args.iface or cfg["IFACE"]
+    wg_conf = WG_DIR / f"{iface}.conf"
+    validate_name(args.name, iface)
+    iface_lines, peers = parse_wg_conf(wg_conf)
+    target = find_peer(peers, args.name)
+
+    server_ip, subnet, listen_port, server_pub = parse_interface_meta(iface_lines)
+    endpoint = resolve_endpoint(args.endpoint, cfg, listen_port)
+    ip = target["allowed_ips"].split(",")[0].split("/")[0].strip()
+    client_priv, client_pub = gen_keypair()
+    psk = gen_psk()
+
+    target["pubkey"] = client_pub
+    target["psk"] = psk
+    target["disabled"] = False
+
+    sync_interface(iface, wg_conf, render_wg_conf(iface_lines, peers))
+    conf_path = write_client_conf(
+        args.name, client_priv, ip, subnet, server_pub, psk, endpoint, cfg
+    )
+    print(f"Revoked old keys for '{args.name}' & generated new keys/PSK (kept {ip}/32) -> {conf_path}")
+    if not args.no_qr:
+        show_qr(conf_path)
+
+
+def cmd_delete(args, cfg):
+    iface = args.iface or cfg["IFACE"]
+    wg_conf = WG_DIR / f"{iface}.conf"
+    validate_name(args.name, iface)
+    iface_lines, peers = parse_wg_conf(wg_conf)
+    new_peers = [p for p in peers if p["name"] != args.name]
+    if len(new_peers) == len(peers):
+        sys.exit(f"Error: peer '{args.name}' not found")
+
+    sync_interface(iface, wg_conf, render_wg_conf(iface_lines, new_peers))
+    conf_path = WG_DIR / f"{args.name}.conf"
+    if conf_path.exists():
+        conf_path.unlink()
+    print(f"Deleted peer '{args.name}' from {iface}, revoked access, and removed {conf_path}")
+
+
+def cmd_qr(args, cfg):
+    iface = args.iface or cfg["IFACE"]
+    validate_name(args.name, iface)
+    show_qr(WG_DIR / f"{args.name}.conf")
+
+
+def main():
+    os.umask(0o077)
+    if os.geteuid() != 0:
+        sys.exit("Error: must run as root")
+
+    cfg = load_settings()
+
+    parser = argparse.ArgumentParser(description="Manage WireGuard peers with auto IP allocation")
+    parser.add_argument("--iface", help=f"WireGuard interface name (default: {cfg['IFACE']})")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("list", help="List configured peers, status, and IPs").set_defaults(func=cmd_list)
+
+    p_add = sub.add_parser("add", help="Add a new peer (auto-allocates next free IP)")
+    p_add.add_argument("name", help="Peer name (e.g. laptop)")
+    p_add.add_argument("--ip", help="Optional specific IPv4 inside the VPN subnet")
+    p_add.add_argument("--endpoint", help="Server endpoint host[:port] (overrides wg-peer.conf)")
+    p_add.add_argument("--no-qr", action="store_true", help="Do not print QR code")
+    p_add.set_defaults(func=cmd_add)
+
+    p_dis = sub.add_parser(
+        "disconnect", aliases=["disable"], help="Immediately disconnect/disable peer (keeps IP & config)"
+    )
+    p_dis.add_argument("name", help="Existing peer name")
+    p_dis.set_defaults(func=cmd_disconnect)
+
+    p_en = sub.add_parser("enable", aliases=["connect"], help="Re-enable a previously disconnected peer")
+    p_en.add_argument("name", help="Existing peer name")
+    p_en.set_defaults(func=cmd_enable)
+
+    p_rev = sub.add_parser(
+        "revoke", aliases=["rotate"], help="Revoke old keys/PSK immediately and issue fresh config (same IP)"
+    )
+    p_rev.add_argument("name", help="Existing peer name")
+    p_rev.add_argument("--endpoint", help="Server endpoint host[:port] (overrides wg-peer.conf)")
+    p_rev.add_argument("--no-qr", action="store_true", help="Do not print QR code")
+    p_rev.set_defaults(func=cmd_revoke)
+
+    p_del = sub.add_parser(
+        "delete", aliases=["remove"], help="Permanently delete peer, revoke access, free IP, and delete config"
+    )
+    p_del.add_argument("name", help="Existing peer name")
+    p_del.set_defaults(func=cmd_delete)
+
+    p_qr = sub.add_parser("qr", help="Show QR code for an existing client config")
+    p_qr.add_argument("name", help="Existing peer name")
+    p_qr.set_defaults(func=cmd_qr)
+
+    args = parser.parse_args()
+    args.func(args, cfg)
+
+
+if __name__ == "__main__":
+    main()

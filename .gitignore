@@ -1,0 +1,8 @@
+*.conf
+!wg-peer.conf.example
+*.key
+*.pub
+*.psk
+*.bak
+__pycache__/
+*.pyc

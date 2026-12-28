@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install coverage
+        run: python3 -m pip install --upgrade coverage
+
+      - name: Run unit tests with coverage (>= 80%)
+        run: |
+          coverage run --include="*/wg-peer" -m unittest discover -s tests -v
+          coverage report -m --fail-under=80
+
+      - name: Lint shell scripts with ShellCheck
+        run: shellcheck wg-peer-logger.sh install.sh
